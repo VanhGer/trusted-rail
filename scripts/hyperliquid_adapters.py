@@ -76,22 +76,38 @@ def metadata(network: str, meta_dir: pathlib.Path | None) -> dict:
 def tables(m: dict) -> dict:
     """assets: asset number -> symbol; quotes: asset number -> the currency its prices are in;
     tokens: a spot token as transfers name it (NAME:tokenId) -> its name."""
-    assets, quotes = {}, {}
+    assets, quotes, price_keys, price_sources, markets = {}, {}, {}, {}, {}
     for i, perp in enumerate(m["meta"]["universe"]):
         assets[str(i)], quotes[str(i)] = perp["name"].lower(), "usdc"
+        price_keys[str(i)], price_sources[str(i)], markets[str(i)] = perp["name"].lower(), "main", "perp"
     tokens = {t["index"]: t for t in m["spotMeta"]["tokens"]}
     for pair in m["spotMeta"]["universe"]:
         base, quote = (tokens[i]["name"] for i in pair["tokens"])
         asset = str(10000 + pair["index"])
         assets[asset], quotes[asset] = f"{base}/{quote}".lower(), quote.lower()
+        # allMids names a spot pair as spotMeta does: `@<index>`, or PURR/USDC.
+        price_keys[asset], price_sources[asset], markets[asset] = pair["name"].lower(), "main", "spot"
     for dex_index, dex in m["dexmeta"].items():
         for i, perp in enumerate(dex["meta"]["universe"]):
             asset = str(100000 + int(dex_index) * 10000 + i)
             # A builder dex quotes in its own collateral token.
             collateral = tokens.get(dex["meta"].get("collateralToken", 0), {"name": "USDC"})["name"]
             assets[asset], quotes[asset] = perp["name"].lower(), collateral.lower()
+            price_keys[asset], price_sources[asset], markets[asset] = perp["name"].lower(), dex["name"], "perp"
     named = {f"{t['name']}:{t['tokenId']}": t["name"] for t in m["spotMeta"]["tokens"]}
-    return {"assets": assets, "quotes": quotes, "tokens": named, **FLAGS}
+    return {"assets": assets, "quotes": quotes, "price_keys": price_keys, "price_sources": price_sources,
+            "markets": markets,
+            "tokens": named, **FLAGS}
+
+
+def reference_prices(t: dict) -> dict:
+    """The mids of every market, read from /info: one read for the exchange's own markets and
+    one for each builder dex. An order names its read (`price_source`) and its key in the
+    answer (`price_key`)."""
+    dexes = sorted(set(t["price_sources"].values()) - {"main"})
+    # A TP/SL market order is filled within 10% of the market, whatever price it states.
+    return {"method": "POST", "path": "/info", "trigger_slippage_bps": 1000,
+            "sources": {"main": {"type": "allMids"}, **{d: {"type": "allMids", "dex": d} for d in dexes}}}
 
 
 def order_fields(at: str) -> dict:
@@ -108,6 +124,10 @@ def order_fields(at: str) -> dict:
                                 "default": "0", "or_zero": True},
         "reduce_only": {"at": f"{at}/r", "as": "lookup", "table": "yes_no", "default": "false"},
         "currency": {"at": f"{at}/a", "as": "lookup", "table": "quotes"},
+        "price_key": {"at": f"{at}/a", "as": "lookup", "table": "price_keys"},
+        "price_source": {"at": f"{at}/a", "as": "lookup", "table": "price_sources"},
+        "market": {"at": f"{at}/a", "as": "lookup", "table": "markets"},
+        "trigger_market": {"at": f"{at}/t/trigger/isMarket", "as": "lookup", "table": "yes_no", "default": "false"},
     }
 
 
@@ -321,10 +341,13 @@ def adapter(network: str, t: dict) -> dict:
                     "cancels are order.cancel; leverage and isolated margin are position.leverage and "
                     f"position.margin; money sent to another address is token.transfer on chain {n['chain']}; "
                     "money moved within the account is funds.move; anything else is account.change, its kind "
-                    "the action's type. A TWAP is refused: it states no price. Reads (/info) pass. Generated "
+                    "the action's type. A TWAP is refused: it states no price. Reads (/info) pass. A sell is "
+                    "worth its size at the higher of its own price and the market's mid (reference_prices: "
+                    "allMids, which the caller reads and gives to `price`). Generated "
                     "by scripts/hyperliquid_adapters.py."),
         "input": "json", "hosts": [n["host"]], "unmatched": "refuse",
         "tables": {k: v for k, v in t.items() if k != "tokens"} | {"tokens": t["tokens"]},
+        "reference_prices": reference_prices(t),
         "actions": l1_actions(n["chain"]),
     }
 

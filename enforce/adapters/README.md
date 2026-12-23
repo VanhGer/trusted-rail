@@ -68,6 +68,7 @@ every category. ISIC has no class for crypto-assets or payment processing, so `c
 | `functions` | Function signatures, so `"as": "function"` can name a selector |
 | `unmatched` | `refuse` (the default) or `pass`: what a covered request no action matches becomes |
 | `tables` | Name → (key → value), for `"as": "lookup"`: names an API gives by number |
+| `reference_prices` | For an exchange: a read of its own API that answers with current prices (`method`, `path`, `sources`: name → the read's JSON body, and optionally `trigger_slippage_bps`). An order names its read in `price_source` and its price's key in the answer (an object of decimal texts) in `price_key`. See "Reference prices" |
 | `actions` | Tried in order; the first whose `when` holds decides |
 
 Each action reads a document: `{"request": {"method", "host", "path", "segments", "query"}, "input": ...}`.
@@ -231,3 +232,27 @@ refuse the model requests that ask. Our runtimes never send those fields.
 | `refuse` | `[{present, reason}]` (a pointer, `*` for any array item or member, with a value), `[{at, is, case, reason}]`, or `[{header, contains, reason}]` (any header of that name, without case). Applied to every model request; header rules to every request |
 
 A JSON key given twice in a model request is refused, since providers may read it differently.
+
+## Reference prices
+
+An order states its own price, and a sell priced far below the market is filled at the market:
+it is worth more than it says (sell 1 BTC "at $1" is a sale of 1 BTC). Typing a request stays a
+function of the request alone, so the price comes in a second step, from the exchange itself:
+
+1. `Adapters::price_reads(&action)` lists the reads an `order.place` needs (`PriceRead`: host,
+   method, path, body), one for each source its sells name. The host is the adapter's own.
+2. The caller makes them over HTTPS and gives the answers to `price(action, &adapters, &answers)`.
+3. Each sell is then worth at least its size at the price read (kept with every digit it was
+   read with, so a price under a millionth counts), which is recorded as
+   `reference_price_micro`; a list's `amount_micro` is the new total. A buy with a price of its
+   own is left as it is: it is filled at its price or lower.
+
+An order whose trigger fills at the market (`trigger_market` "yes") is not bounded by its own
+price on either side. It is worth at least its size at the higher of its trigger price and the
+price read, and a buy that much more by `trigger_slippage_bps` (Hyperliquid: 1000, the 10% its
+TP/SL market orders may slip).
+
+Such an order whose price was not read is refused, unless it can only reduce a position in a
+perpetual (`reduce_only` "yes" and `market` "perp"), which keeps its stated value. A spot sale
+reduces no position, so it has no such exception. Hyperliquid's adapters read `allMids`
+(`/info`): one read for its own markets, one for each builder dex.

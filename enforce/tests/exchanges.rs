@@ -1,6 +1,6 @@
 //! The exchange adapters, Hyperliquid and Binance, and the WebSocket rule.
 use serde_json::{json, Value};
-use trusted_rail_enforce::{type_request, Adapters, Observed, Typed};
+use trusted_rail_enforce::{price, type_request, Adapters, Observed, PriceRead, Typed};
 
 fn request<'a>(
     method: &'a str,
@@ -87,6 +87,192 @@ fn a_hyperliquid_order_is_its_price_times_its_size_on_the_named_perpetual() {
         "a": 0, "b": false, "p": "90000", "s": "0.01", "r": true,
         "t": {"trigger": {"isMarket": false, "triggerPx": "90100", "tpsl": "sl"}}
     }))));
+}
+
+fn action(t: Typed) -> trusted_rail::action::Action {
+    match t {
+        Typed::Money(a) => a,
+        other => panic!("expected money, got {other:?}"),
+    }
+}
+
+/// A sell priced far below the market is filled at the market, so it is worth its
+/// size at the exchange's own price; a buy is worth at most what it states.
+#[test]
+fn a_hyperliquid_sell_is_worth_its_size_at_the_higher_of_its_price_and_the_markets() {
+    let adapters = Adapters::builtin();
+    let order = |a: u64, buy: bool, p: &str, s: &str, reduce: bool| json!({"a": a, "b": buy, "p": p, "s": s, "r": reduce, "t": {"limit": {"tif": "Ioc"}}});
+    let mids = |read: &PriceRead| {
+        (
+            read.clone(),
+            json!({"BTC": "100000.5", "kPEPE": "0.01", "@1": "6.5"}),
+        )
+    };
+
+    // A buy needs no read and is left as it is.
+    let buy = action(exchange(hl_order(order(0, true, "1", "1", false))));
+    assert!(adapters.price_reads(&buy).is_empty());
+    assert_eq!(price(buy.clone(), &adapters, &[]), Typed::Money(buy));
+
+    // Sell 1 BTC "at $1": one read, of the exchange's own host, and the order is
+    // worth $100,000.50, not $1.
+    let sell = action(exchange(hl_order(order(0, false, "1", "1", false))));
+    assert_eq!(sell.parameters["amount_micro"], 1_000_000u64);
+    let reads = adapters.price_reads(&sell);
+    assert_eq!(
+        reads,
+        vec![PriceRead {
+            host: HL.into(),
+            method: "POST".into(),
+            path: "/info".into(),
+            body: json!({"type": "allMids"}),
+        }]
+    );
+    let (_, _, p) = money(price(sell.clone(), &adapters, &[mids(&reads[0])]));
+    assert_eq!(p["amount_micro"], 100_000_500_000u64);
+    assert_eq!(p["reference_price_micro"], 100_000_500_000u64);
+    assert_eq!(p["limit_price_micro"], 1_000_000u64);
+
+    // Priced above the market, it keeps its own value; the price read is recorded.
+    let high = action(exchange(hl_order(order(0, false, "120000", "0.5", false))));
+    let (_, _, p) = money(price(high, &adapters, &[mids(&reads[0])]));
+    assert_eq!(p["amount_micro"], 60_000_000_000u64);
+    assert_eq!(p["reference_price_micro"], 100_000_500_000u64);
+
+    // The price not read: a sell that opens is refused, one that only reduces is not.
+    for answers in [
+        vec![],
+        vec![(reads[0].clone(), json!({"ETH": "3000"}))],
+        vec![(reads[0].clone(), json!({"BTC": "0"}))],
+    ] {
+        assert!(refused(price(sell.clone(), &adapters, &answers)).contains("could not be read"));
+    }
+    let close = action(exchange(hl_order(order(0, false, "1", "1", true))));
+    let (_, _, p) = money(price(close.clone(), &adapters, &[]));
+    assert_eq!(p["amount_micro"], 1_000_000u64);
+    assert!(p.get("reference_price_micro").is_none());
+    let (_, _, p) = money(price(close, &adapters, &[mids(&reads[0])]));
+    assert_eq!(p["amount_micro"], 100_000_500_000u64);
+    // An answer to another read, or from another host, is not this one's.
+    let mut other = mids(&reads[0]);
+    other.0.host = HL_TESTNET.into();
+    assert!(refused(price(sell.clone(), &adapters, &[other])).contains("could not be read"));
+
+    // A batch: each sell is valued, a buy is not, and the total is theirs. A spot pair's
+    // price is named by its index, a builder dex's is read from that dex.
+    let batch = action(exchange(
+        json!({"type": "order", "grouping": "na", "orders": [
+            order(0, true, "100", "2", false),
+            order(0, false, "1", "0.001", false),
+            order(10001, false, "1", "10", false),
+            order(110000, false, "5", "1", false),
+        ]}),
+    ));
+    let reads = adapters.price_reads(&batch);
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[1].body, json!({"type": "allMids", "dex": "xyz"}));
+    let answers = [
+        mids(&reads[0]),
+        (reads[1].clone(), json!({"xyz:XYZ100": "25000"})),
+    ];
+    let (_, _, p) = money(price(batch, &adapters, &answers));
+    let worth: Vec<u64> = p["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["amount_micro"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        worth,
+        [200_000_000, 100_000_500, 65_000_000, 25_000_000_000]
+    );
+    assert_eq!(p["amount_micro"], worth.iter().sum::<u64>());
+
+    // A price under a millionth keeps every digit: 1e9 of a token "at 0.00000001", whose
+    // mid is 0.00000063, is worth $630, not $10; and 1e6 at 0.000007 with a mid of
+    // 0.00000717 is worth $7.17, not $8.
+    let main = &adapters.price_reads(&sell)[0];
+    let tiny = (
+        main.clone(),
+        json!({"@33": "0.00000063", "@7": "0.00000717"}),
+    );
+    let dust = action(exchange(hl_order(order(
+        10033,
+        false,
+        "0.00000001",
+        "1000000000",
+        false,
+    ))));
+    assert_eq!(dust.parameters["amount_micro"], 10_000_000u64);
+    let (_, _, p) = money(price(dust, &adapters, std::slice::from_ref(&tiny)));
+    assert_eq!(p["amount_micro"], 630_000_000u64);
+    assert_eq!(p["reference_price_micro"], 1u64);
+    let near = action(exchange(hl_order(order(
+        10007, false, "0.000007", "1000000", false,
+    ))));
+    let (_, _, p) = money(price(near, &adapters, &[tiny]));
+    assert_eq!(p["amount_micro"], 7_170_000u64);
+
+    // A spot sale reduces no position: marked reduce-only, it is still refused when
+    // its price was not read.
+    let spot = action(exchange(hl_order(order(10001, false, "1", "10", true))));
+    assert_eq!(spot.parameters["market"], "spot");
+    assert!(refused(price(spot, &adapters, &[])).contains("could not be read"));
+
+    // A trigger that fills at the market is not bounded by the order's own price, on
+    // either side: it is worth its size at the higher of its trigger and the market,
+    // and a buy 10% more.
+    let stop = |buy: bool, trigger: &str, market: bool, reduce: bool| {
+        action(exchange(hl_order(
+            json!({"a": 0, "b": buy, "p": "1", "s": "1", "r": reduce,
+            "t": {"trigger": {"isMarket": market, "triggerPx": trigger, "tpsl": "sl"}}}),
+        )))
+    };
+    let buy = stop(true, "110000", true, false);
+    assert_eq!(adapters.price_reads(&buy).len(), 1);
+    let (_, _, p) = money(price(buy.clone(), &adapters, &[mids(main)]));
+    assert_eq!(p["amount_micro"], 121_000_000_000u64);
+    let (_, _, p) = money(price(
+        stop(true, "90000", true, false),
+        &adapters,
+        &[mids(main)],
+    ));
+    assert_eq!(p["amount_micro"], 110_000_550_000u64);
+    let (_, _, p) = money(price(
+        stop(false, "110000", true, false),
+        &adapters,
+        &[mids(main)],
+    ));
+    assert_eq!(p["amount_micro"], 110_000_000_000u64);
+    assert!(refused(price(buy, &adapters, &[])).contains("could not be read"));
+    // One that only reduces a perpetual still goes through unread.
+    money(price(stop(true, "110000", true, true), &adapters, &[]));
+    // A trigger with a limit is a buy at its own price or lower: left as it is.
+    let limit = stop(true, "110000", false, false);
+    assert!(adapters.price_reads(&limit).is_empty());
+    assert_eq!(price(limit.clone(), &adapters, &[]), Typed::Money(limit));
+
+    // The testnet's orders are checked against the testnet's prices.
+    let body =
+        json!({"action": hl_order(order(0, false, "1", "1", false)), "nonce": 1, "signature": {}});
+    let test = action(request(
+        "POST",
+        HL_TESTNET,
+        "/exchange",
+        "",
+        &[],
+        body.to_string().as_bytes(),
+    ));
+    assert_eq!(adapters.price_reads(&test)[0].host, HL_TESTNET);
+    // Anything that is not an order is returned as it is.
+    let leverage = action(exchange(
+        json!({"type": "updateLeverage", "asset": 0, "isCross": true, "leverage": 3}),
+    ));
+    assert!(adapters.price_reads(&leverage).is_empty());
+    assert_eq!(
+        price(leverage.clone(), &adapters, &[]),
+        Typed::Money(leverage)
+    );
 }
 
 #[test]
@@ -457,6 +643,11 @@ fn the_hyperliquid_testnet_adapter_differs_only_in_host_chain_and_numbers() {
         for key in ["id", "summary", "hosts", "tables"] {
             fields.remove(key);
         }
+        // Each network has its own builder dexes.
+        fields["reference_prices"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sources");
     }
     let test: Value = serde_json::from_str(&test.to_string().replace(
         r#""const":"hyperliquid-testnet""#,
