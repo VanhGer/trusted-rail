@@ -99,7 +99,7 @@ fn main() {
         let stark_vk = bincode::serialize(&vk).unwrap();
         std::fs::write(dir.join("vk.bin.tmp"), &stark_vk).unwrap();
         std::fs::rename(dir.join("vk.bin.tmp"), dir.join("vk.bin")).unwrap();
-        let manifest = serde_json::json!({"ziren_revision":"2cfde11b5647eaa7120fdfa39a99ba5d5a80122f","program_sha256":hex::encode(Sha256::digest(&elf)),"program_vkey_hash":format!("0x{hash}"),"verifying_key_sha256":hex::encode(Sha256::digest(hex::decode(&hash).unwrap())),"stark_vk_sha256":hex::encode(Sha256::digest(&stark_vk))});
+        let manifest = serde_json::json!({"ziren_revision":"a9322c2810eb4ecde5d833ec85b11e2c6820826a","program_sha256":hex::encode(Sha256::digest(&elf)),"program_vkey_hash":format!("0x{hash}"),"verifying_key_sha256":hex::encode(Sha256::digest(hex::decode(&hash).unwrap())),"stark_vk_sha256":hex::encode(Sha256::digest(&stark_vk))});
         std::fs::write(
             dir.join("program.json.tmp"),
             serde_json::to_vec_pretty(&manifest).unwrap(),
